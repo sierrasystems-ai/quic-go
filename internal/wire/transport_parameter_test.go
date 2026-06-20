@@ -130,6 +130,61 @@ func TestMarshalAndUnmarshalTransportParameters(t *testing.T) {
 	require.Equal(t, minAckDelay, *p.MinAckDelay)
 }
 
+func TestTransportParametersDefaultMaxRecordSize(t *testing.T) {
+	data := (&TransportParameters{
+		StatelessResetToken:     &protocol.StatelessResetToken{},
+		ActiveConnectionIDLimit: protocol.DefaultActiveConnectionIDLimit,
+	}).Marshal(protocol.PerspectiveServer)
+	var p TransportParameters
+	require.NoError(t, p.Unmarshal(data, protocol.PerspectiveServer))
+	require.Equal(t, DefaultMaxRecordSize, p.MaxRecordSize)
+	require.False(t, p.MaxRecordSizeSet)
+}
+
+func TestTransportParameterMaxRecordSizeQMuxMarshalOnly(t *testing.T) {
+	params := &TransportParameters{
+		StatelessResetToken:     &protocol.StatelessResetToken{},
+		ActiveConnectionIDLimit: protocol.DefaultActiveConnectionIDLimit,
+		MaxRecordSize:           DefaultMaxRecordSize + 42,
+	}
+	var p TransportParameters
+	require.NoError(t, p.Unmarshal(params.Marshal(protocol.PerspectiveServer), protocol.PerspectiveServer))
+	require.Equal(t, DefaultMaxRecordSize, p.MaxRecordSize)
+	require.False(t, p.MaxRecordSizeSet)
+
+	p = TransportParameters{}
+	require.NoError(t, p.UnmarshalQMux(params.MarshalQMux()))
+	require.Equal(t, DefaultMaxRecordSize+42, p.MaxRecordSize)
+	require.True(t, p.MaxRecordSizeSet)
+}
+
+func TestTransportParameterMaxRecordSizeRejectedByQUICUnmarshal(t *testing.T) {
+	b := quicvarint.Append(nil, uint64(maxRecordSizeParameterID))
+	b = quicvarint.Append(b, uint64(quicvarint.Len(uint64(DefaultMaxRecordSize))))
+	b = quicvarint.Append(b, uint64(DefaultMaxRecordSize))
+	data := appendInitialSourceConnectionID(b)
+
+	err := (&TransportParameters{}).Unmarshal(data, protocol.PerspectiveClient)
+	require.Error(t, err)
+	transportErr, ok := err.(*qerr.TransportError)
+	require.True(t, ok)
+	require.Equal(t, qerr.TransportParameterError, transportErr.ErrorCode)
+	require.Equal(t, "transport parameter 0x571c59429cd0845 is only valid for QMux", transportErr.ErrorMessage)
+}
+
+func TestTransportParameterQMuxMaxRecordSizeTooSmall(t *testing.T) {
+	b := quicvarint.Append(nil, uint64(maxRecordSizeParameterID))
+	b = quicvarint.Append(b, uint64(quicvarint.Len(uint64(DefaultMaxRecordSize-1))))
+	b = quicvarint.Append(b, uint64(DefaultMaxRecordSize-1))
+
+	err := (&TransportParameters{}).UnmarshalQMux(b)
+	require.Error(t, err)
+	transportErr, ok := err.(*qerr.TransportError)
+	require.True(t, ok)
+	require.Equal(t, qerr.TransportParameterError, transportErr.ErrorCode)
+	require.Equal(t, "invalid value for max_record_size: 16381 (minimum 16382)", transportErr.ErrorMessage)
+}
+
 func TestMarshalAdditionalTransportParameters(t *testing.T) {
 	origAdditionalTransportParametersClient := AdditionalTransportParametersClient
 	t.Cleanup(func() {
