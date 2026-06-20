@@ -211,6 +211,7 @@ type Conn struct {
 	pacingDeadline monotime.Time
 
 	peerParams *wire.TransportParameters
+	qmux       *qmuxState
 
 	timer *time.Timer
 	// keepAlivePingSent stores whether a keep alive PING is in flight.
@@ -520,6 +521,9 @@ func (c *Conn) preSetup() {
 		c.config.EnableStreamResetPartialDelivery,
 		false, // ACK_FREQUENCY is not supported yet
 	)
+	if c.qmux != nil {
+		c.frameParser.SetSupportsQMux(true)
+	}
 	c.rttStats = utils.NewRTTStats()
 	c.connFlowController = flowcontrol.NewConnectionFlowController(
 		protocol.ByteCount(c.config.InitialConnectionReceiveWindow),
@@ -577,6 +581,10 @@ func (c *Conn) run() (err error) {
 	}()
 
 	c.timer = time.NewTimer(monotime.Until(c.idleTimeoutStartTime().Add(c.config.HandshakeIdleTimeout)))
+	var qmuxWrittenFrameBatchesAvailable <-chan struct{}
+	if c.qmux != nil {
+		qmuxWrittenFrameBatchesAvailable = c.qmux.writtenFrameBatchesAvailable
+	}
 
 	if err := c.cryptoStreamHandler.StartHandshake(c.ctx); err != nil {
 		return err
@@ -636,6 +644,10 @@ runLoop:
 			}
 		}
 
+		if c.handleQMuxWrittenFrameBatches() {
+			continue
+		}
+
 		// 2nd: receive packets.
 		processed, err := c.handlePackets() // don't check receivedPackets.Len() in the run loop to avoid locking the mutex
 		if err != nil {
@@ -660,6 +672,8 @@ runLoop:
 			case <-c.timer.C:
 			case <-c.sendingScheduled:
 			case <-sendQueueAvailable:
+			case <-qmuxWrittenFrameBatchesAvailable:
+				c.handleQMuxWrittenFrameBatches()
 			case <-c.notifyReceivedPacket:
 				wasProcessed, err := c.handlePackets()
 				if err != nil {
@@ -686,7 +700,14 @@ runLoop:
 		if keepAliveTime := c.nextKeepAliveTime(); !keepAliveTime.IsZero() && !now.Before(keepAliveTime) {
 			// send a PING frame since there is no activity in the connection
 			c.logger.Debugf("Sending a keep-alive PING to keep the connection alive.")
-			c.framer.QueueControlFrame(&wire.PingFrame{})
+			if c.qmux != nil {
+				// QMux prohibits PING frames; use a QX_PING frame instead. Queueing it
+				// directly (rather than rewriting a PingFrame while packing) lets the
+				// framer account for its full size when filling the record.
+				c.framer.QueueControlFrame(&wire.QXPingFrame{SequenceNumber: c.qmux.nextPingRequest()})
+			} else {
+				c.framer.QueueControlFrame(&wire.PingFrame{})
+			}
 			c.keepAlivePingSent = true
 		} else if !c.handshakeComplete && now.Sub(c.creationTime) >= c.config.handshakeTimeout() {
 			c.destroyImpl(qerr.ErrHandshakeTimeout)
@@ -1001,6 +1022,9 @@ func (c *Conn) handleHandshakeConfirmed(now monotime.Time) error {
 const maxPacketsToProcess = 32
 
 func (c *Conn) handlePackets() (wasProcessed bool, _ error) {
+	if c.qmux != nil {
+		return c.handleQMuxRecords()
+	}
 	// Process packets from the receivedPackets queue.
 	// Limit the number of packets to process to maxPacketsToProcess,
 	// so we eventually get a chance to send out an ACK when receiving a lot of packets.
@@ -1047,6 +1071,89 @@ func (c *Conn) handlePackets() (wasProcessed bool, _ error) {
 		}
 	}
 	return wasProcessed, nil
+}
+
+func (c *Conn) handleQMuxRecords() (wasProcessed bool, _ error) {
+	c.receivedPacketMx.Lock()
+
+	if c.receivedPackets.Empty() {
+		c.receivedPacketMx.Unlock()
+		return false, nil
+	}
+
+	var hasMoreRecords bool
+	for range maxPacketsToProcess {
+		p := c.receivedPackets.PopFront()
+		c.receivedPacketMx.Unlock()
+
+		processed, err := c.handleOneQMuxRecord(p)
+		p.buffer.Release()
+		if err != nil {
+			return false, err
+		}
+		if processed {
+			wasProcessed = true
+		}
+		c.receivedPacketMx.Lock()
+		hasMoreRecords = !c.receivedPackets.Empty()
+		if !hasMoreRecords {
+			break
+		}
+	}
+	c.receivedPacketMx.Unlock()
+
+	if hasMoreRecords {
+		select {
+		case c.notifyReceivedPacket <- struct{}{}:
+		default:
+		}
+	}
+	return wasProcessed, nil
+}
+
+func (c *Conn) handleOneQMuxRecord(p receivedPacket) (bool, error) {
+	c.sentPacketHandler.ReceivedBytes(p.Size(), p.rcvTime)
+
+	var log func([]qlog.Frame)
+	if c.qlogger != nil {
+		log = func(frames []qlog.Frame) {
+			c.qlogger.RecordEvent(qlog.PacketReceived{
+				Header: qlog.PacketHeader{
+					PacketType:       qlog.PacketType1RTT,
+					PacketNumber:     protocol.InvalidPacketNumber,
+					DestConnectionID: protocol.ConnectionID{},
+					KeyPhaseBit:      protocol.KeyPhaseZero,
+				},
+				Raw: qlog.RawInfo{
+					Length:        int(p.Size()),
+					PayloadLength: int(p.Size()),
+				},
+				Frames: frames,
+				ECN:    toQlogECN(p.ecn),
+			})
+		}
+	}
+
+	_, _, err := c.handleUnpackedQMuxRecord(p.data, p.rcvTime, log)
+	if err != nil {
+		return false, err
+	}
+	c.blocked = blockModeNone
+	return true, nil
+}
+
+func (c *Conn) handleQMuxWrittenFrameBatches() bool {
+	if c.qmux == nil {
+		return false
+	}
+	packets := c.qmux.popWrittenFrameBatches()
+	if len(packets) == 0 {
+		return false
+	}
+	for _, p := range packets {
+		acknowledgeWrittenFrames(p)
+	}
+	return true
 }
 
 func (c *Conn) handleOnePacket(rp receivedPacket, datagramID qlog.DatagramID) (wasProcessed bool, _ error) {
@@ -1766,6 +1873,23 @@ func (c *Conn) handleUnpackedShortHeaderPacket(
 	return isNonProbing, pathChallenge, nil
 }
 
+func (c *Conn) handleUnpackedQMuxRecord(
+	data []byte,
+	rcvTime monotime.Time,
+	log func([]qlog.Frame),
+) (isNonProbing bool, pathChallenge *wire.PathChallengeFrame, _ error) {
+	c.lastPacketReceivedTime = rcvTime
+	c.firstAckElicitingPacketAfterIdleSentTime = 0
+	c.keepAlivePingSent = false
+
+	_, isNonProbing, pathChallenge, err := c.handleFrames(data, protocol.ConnectionID{}, protocol.Encryption1RTT, log, rcvTime)
+	if err != nil {
+		return false, nil, err
+	}
+	c.sentPacketHandler.ReceivedPacket(protocol.Encryption1RTT, rcvTime)
+	return isNonProbing, pathChallenge, nil
+}
+
 // handleFrames parses the frames, one after the other, and handles them.
 // It returns the last PATH_CHALLENGE frame contained in the packet, if any.
 func (c *Conn) handleFrames(
@@ -1821,7 +1945,12 @@ func (c *Conn) handleFrames(
 				continue
 			}
 			wire.LogFrame(c.logger, streamFrame, false)
-			handleErr = c.streamsMap.HandleStreamFrame(streamFrame, rcvTime)
+			if c.qmux != nil {
+				handleErr = c.qmux.checkStreamFrameOrdering(streamFrame)
+			}
+			if handleErr == nil {
+				handleErr = c.streamsMap.HandleStreamFrame(streamFrame, rcvTime)
+			}
 		} else if frameType.IsAckFrameType() {
 			ackFrame, l, err := c.frameParser.ParseAckFrame(frameType, data, encLevel, c.version)
 			if err != nil {
@@ -1930,6 +2059,26 @@ func (c *Conn) handleFrame(
 	case *wire.StopSendingFrame:
 		err = c.streamsMap.HandleStopSendingFrame(frame)
 	case *wire.PingFrame:
+	case *wire.QXPingFrame:
+		if c.qmux == nil {
+			err = &qerr.TransportError{
+				ErrorCode:    qerr.FrameEncodingError,
+				ErrorMessage: "received QX_PING on non-QMux connection",
+			}
+			break
+		}
+		if frame.IsResponse {
+			c.qmux.receivedPingResponse(frame.SequenceNumber)
+			c.keepAlivePingSent = false
+		} else {
+			c.qmux.queuePingResponse(frame.SequenceNumber)
+			c.scheduleSending()
+		}
+	case *wire.QXTransportParametersFrame:
+		err = &qerr.TransportError{
+			ErrorCode:    qerr.TransportParameterError,
+			ErrorMessage: "received QX_TRANSPORT_PARAMETERS after connection setup",
+		}
 	case *wire.PathChallengeFrame:
 		c.handlePathChallengeFrame(frame)
 		pathChallenge = frame
@@ -1969,6 +2118,17 @@ func (c *Conn) handlePacket(p receivedPacket) {
 		c.receivedPacketMx.Unlock()
 		return
 	}
+	c.receivedPackets.PushBack(p)
+	c.receivedPacketMx.Unlock()
+
+	select {
+	case c.notifyReceivedPacket <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Conn) queueQMuxRecord(p receivedPacket) {
+	c.receivedPacketMx.Lock()
 	c.receivedPackets.PushBack(p)
 	c.receivedPacketMx.Unlock()
 
@@ -2383,6 +2543,15 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 }
 
 func (c *Conn) checkTransportParameters(params *wire.TransportParameters) error {
+	if c.qmux != nil {
+		if params.MaxRecordSize < wire.DefaultMaxRecordSize {
+			return fmt.Errorf("invalid max_record_size: %d", params.MaxRecordSize)
+		}
+		return nil
+	}
+	if params.MaxRecordSizeSet {
+		return errors.New("received max_record_size transport parameter on non-QMux connection")
+	}
 	if c.logger.Debug() {
 		c.logger.Debugf("Processed Transport Parameters: %s", params)
 	}
@@ -2422,6 +2591,11 @@ func (c *Conn) applyTransportParameters() {
 	}
 	c.keepAliveInterval = min(c.config.KeepAlivePeriod, c.idleTimeout/2)
 	c.streamsMap.HandleTransportParameters(params)
+	if c.qmux != nil {
+		c.connFlowController.UpdateSendWindow(params.InitialMaxData)
+		c.maxPayloadSizeEstimate.Store(uint32(params.MaxRecordSize))
+		return
+	}
 	c.frameParser.SetAckDelayExponent(params.AckDelayExponent)
 	c.connFlowController.UpdateSendWindow(params.InitialMaxData)
 	c.rttStats.SetMaxAckDelay(params.MaxAckDelay)
@@ -2559,7 +2733,12 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 
 func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 	for {
-		buf := getPacketBuffer()
+		var buf *packetBuffer
+		if c.qmux != nil {
+			buf = getLargePacketBuffer()
+		} else {
+			buf = getPacketBuffer()
+		}
 		ecn := c.sentPacketHandler.ECNMode(true)
 		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
 			if err == errNothingToPack {
@@ -2865,6 +3044,9 @@ func (c *Conn) sendConnectionClose(e error) ([]byte, error) {
 }
 
 func (c *Conn) maxPacketSize() protocol.ByteCount {
+	if c.qmux != nil {
+		return c.qmux.maxRecordSize
+	}
 	if c.mtuDiscoverer == nil {
 		// Use the configured packet size on the client side.
 		// If the server sends a max_udp_payload_size that's smaller than this size, we can ignore this:
@@ -3015,6 +3197,9 @@ func (c *Conn) onStreamCompleted(id protocol.StreamID) {
 		c.closeLocal(err)
 	}
 	c.framer.RemoveActiveStream(id)
+	if c.qmux != nil {
+		c.qmux.removeStreamOffset(id)
+	}
 }
 
 // SendDatagram sends a message using a QUIC datagram, as specified in RFC 9221,
@@ -3081,6 +3266,9 @@ func (c *Conn) getPathManager() *pathManagerOutgoing {
 }
 
 func (c *Conn) AddPath(t *Transport) (*Path, error) {
+	if c.qmux != nil {
+		return nil, errors.New("QMux connections don't support connection migration")
+	}
 	if c.perspective == protocol.PerspectiveServer {
 		return nil, errors.New("server cannot initiate connection migration")
 	}
