@@ -80,6 +80,15 @@ func TestQMuxStreamRoundTrip(t *testing.T) {
 	<-serverDone
 }
 
+func TestQMuxDatagramRoundTrip(t *testing.T) {
+	client, server := newQMuxConnPair(t, &Config{EnableDatagrams: true})
+
+	require.NoError(t, client.SendDatagram([]byte("datagram over qmux")))
+	data, err := server.ReceiveDatagram(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []byte("datagram over qmux"), data)
+}
+
 func TestQMuxRejectsPostSetupTransportParameters(t *testing.T) {
 	client, server := newQMuxConnPair(t, nil)
 

@@ -124,7 +124,7 @@ func newQMuxConnection(ctx context.Context, conn net.Conn, perspective protocol.
 		c.queueControlFrame,
 		zeroLengthConnectionIDGenerator{},
 	)
-	c.packer = &qmuxPacker{state: state, framer: c.framer}
+	c.packer = &qmuxPacker{state: state, framer: c.framer, datagramQueue: c.datagramQueue}
 	c.peerParams = peerParams
 	c.applyTransportParameters()
 	close(c.handshakeCompleteChan)
@@ -175,6 +175,9 @@ func newQMuxTransportParameters(conf *Config) *wire.TransportParameters {
 		MaxUniStreamNum:                protocol.StreamNum(conf.MaxIncomingUniStreams),
 		MaxDatagramFrameSize:           protocol.InvalidByteCount,
 		MaxRecordSize:                  wire.DefaultMaxRecordSize,
+	}
+	if conf.EnableDatagrams {
+		params.MaxDatagramFrameSize = wire.MaxDatagramSize
 	}
 	return params
 }
